@@ -318,7 +318,8 @@ export async function recall(ctx: Context, opts: RecallOptions): Promise<RecallR
 }
 
 /** Records quoting the path, or in the chain of the records with that key; then §7.2 steps 2–5. */
-export async function about(ctx: Context, pathOrKey: string): Promise<RecallResult | Abstain> {
+export async function about(ctx: Context, pathOrKey: string, includeStates?: State[]): Promise<RecallResult | Abstain> {
+  const include = checkInclude(includeStates);
   const warnings = await ctx.sync();
   const rows = ctx.view();
   const d = await ctx.deriver(rows);
@@ -349,7 +350,66 @@ export async function about(ctx: Context, pathOrKey: string): Promise<RecallResu
   const ordered = [...ids]
     .map((id) => byId.get(id) as RecordRow)
     .sort((a, b) => Number(b.type === 'memory/fact') - Number(a.type === 'memory/fact') || (a.id < b.id ? -1 : 1));
-  return serve(ctx, d, [ordered], [], DEFAULT_BUDGET_TOKENS, warnings);
+  return serve(ctx, d, [ordered], include, DEFAULT_BUDGET_TOKENS, warnings);
+}
+
+export interface FileRecord {
+  id: string;
+  title: string;
+  body: string;
+  tag: string | null;
+  type: RecordType;
+  state: State;
+  reason: string | null;
+  /** A global head of its chain: a non-head that fails has a newer value and is not news. */
+  head: boolean;
+  flagged: boolean;
+  area: RecordRow['area'];
+  recorded: string;
+  /** The asked-for files it quotes. */
+  files: string[];
+  /** Per quoted file: the commit its quote was taken at (absent for a legacy whole-file source). */
+  commits: Record<string, string>;
+}
+
+/**
+ * Every record quoting `file`, in any state, for the post_tool hook (0.2 spec §16). Unlike
+ * `about()` it never stamps `recall:<id>`: a hook reading a file is not a use (§14.12), and it
+ * needs the records that stopped matching, which `about()` holds back. Candidates are left out:
+ * an unreviewed record is never one hook call away from an agent.
+ */
+export async function fileRecords(ctx: Context, files: readonly string[]): Promise<{ records: FileRecord[]; warnings: string[] }> {
+  const warnings = await ctx.sync();
+  const rows = ctx.view();
+  const targets = new Set(files.map(normPath));
+  const mine = rows.filter((r) => r.paths.some((p) => targets.has(p)));
+  if (mine.length === 0) return { records: [], warnings };
+  const d = await ctx.deriver(rows);
+  const records: FileRecord[] = [];
+  for (const row of mine) {
+    const s = await stateOf(d, row.id);
+    if (s === null || s.state === 'candidate' || s.state === 'forgotten') continue;
+    const matched = row.paths.filter((p) => targets.has(p));
+    const commits: Record<string, string> = {};
+    for (const src of row.sources) if ('commit' in src && matched.includes(src.resource)) commits[src.resource] = src.commit;
+    records.push({
+      id: row.id,
+      title: row.title,
+      body: row.body,
+      tag: row.tag,
+      type: row.type,
+      state: s.state,
+      reason: s.reason,
+      head: s.head,
+      flagged: row.flagged,
+      area: row.area,
+      recorded: row.recorded,
+      files: matched,
+      commits,
+    });
+  }
+  records.sort((a, b) => (a.id < b.id ? -1 : 1));
+  return { records, warnings };
 }
 
 /** The chain of an id or key, oldest root first (topological over supersedes; ties by id). */

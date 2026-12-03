@@ -9,6 +9,7 @@
 // flat `{tool_name, tool_input}` objects are read by the same walker on a best-effort basis.
 
 import fs from 'node:fs';
+import { openRegular } from './safe-read.js';
 
 /** Transcripts can be large; the tail holds the session's recent turns. */
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -171,9 +172,12 @@ function readLines(file: string): { lines: Line[]; size: number } {
   let start: number;
   let size: number;
   try {
-    const fd = fs.openSync(file, 'r');
+    // A FIFO or device as transcript_path must not block the hook: regular files only.
+    const o = openRegular(file);
+    if (typeof o === 'string') return { lines: [], size: 0 };
+    const fd = o.fd;
     try {
-      size = fs.fstatSync(fd).size;
+      size = o.size;
       start = Math.max(0, size - MAX_BYTES);
       buf = Buffer.alloc(size - start);
       fs.readSync(fd, buf, 0, buf.length, start);
