@@ -5,6 +5,7 @@ import { CacheBusyError, type RecordRow } from './cache.js';
 import type { Context } from './context.js';
 import { type Derived, type Deriver, LABEL_NEWER_FAILS, LABEL_UNREVIEWED, type State, type TrustSource } from './derive.js';
 import { RefusedError } from './gate.js';
+import { lastServed, readOutcomes } from './outcomes.js';
 import { RecordError, type RecordType } from './record.js';
 
 export const DEFAULT_BUDGET_TOKENS = 1500;
@@ -317,7 +318,8 @@ export async function recall(ctx: Context, opts: RecallOptions): Promise<RecallR
 }
 
 /** Records quoting the path, or in the chain of the records with that key; then §7.2 steps 2–5. */
-export async function about(ctx: Context, pathOrKey: string): Promise<RecallResult | Abstain> {
+export async function about(ctx: Context, pathOrKey: string, includeStates?: State[]): Promise<RecallResult | Abstain> {
+  const include = checkInclude(includeStates);
   const warnings = await ctx.sync();
   const rows = ctx.view();
   const d = await ctx.deriver(rows);
@@ -348,7 +350,66 @@ export async function about(ctx: Context, pathOrKey: string): Promise<RecallResu
   const ordered = [...ids]
     .map((id) => byId.get(id) as RecordRow)
     .sort((a, b) => Number(b.type === 'memory/fact') - Number(a.type === 'memory/fact') || (a.id < b.id ? -1 : 1));
-  return serve(ctx, d, [ordered], [], DEFAULT_BUDGET_TOKENS, warnings);
+  return serve(ctx, d, [ordered], include, DEFAULT_BUDGET_TOKENS, warnings);
+}
+
+export interface FileRecord {
+  id: string;
+  title: string;
+  body: string;
+  tag: string | null;
+  type: RecordType;
+  state: State;
+  reason: string | null;
+  /** A global head of its chain: a non-head that fails has a newer value and is not news. */
+  head: boolean;
+  flagged: boolean;
+  area: RecordRow['area'];
+  recorded: string;
+  /** The asked-for files it quotes. */
+  files: string[];
+  /** Per quoted file: the commit its quote was taken at (absent for a legacy whole-file source). */
+  commits: Record<string, string>;
+}
+
+/**
+ * Every record quoting `file`, in any state, for the post_tool hook (0.2 spec §16). Unlike
+ * `about()` it never stamps `recall:<id>`: a hook reading a file is not a use (§14.12), and it
+ * needs the records that stopped matching, which `about()` holds back. Candidates are left out:
+ * an unreviewed record is never one hook call away from an agent.
+ */
+export async function fileRecords(ctx: Context, files: readonly string[]): Promise<{ records: FileRecord[]; warnings: string[] }> {
+  const warnings = await ctx.sync();
+  const rows = ctx.view();
+  const targets = new Set(files.map(normPath));
+  const mine = rows.filter((r) => r.paths.some((p) => targets.has(p)));
+  if (mine.length === 0) return { records: [], warnings };
+  const d = await ctx.deriver(rows);
+  const records: FileRecord[] = [];
+  for (const row of mine) {
+    const s = await stateOf(d, row.id);
+    if (s === null || s.state === 'candidate' || s.state === 'forgotten') continue;
+    const matched = row.paths.filter((p) => targets.has(p));
+    const commits: Record<string, string> = {};
+    for (const src of row.sources) if ('commit' in src && matched.includes(src.resource)) commits[src.resource] = src.commit;
+    records.push({
+      id: row.id,
+      title: row.title,
+      body: row.body,
+      tag: row.tag,
+      type: row.type,
+      state: s.state,
+      reason: s.reason,
+      head: s.head,
+      flagged: row.flagged,
+      area: row.area,
+      recorded: row.recorded,
+      files: matched,
+      commits,
+    });
+  }
+  records.sort((a, b) => (a.id < b.id ? -1 : 1));
+  return { records, warnings };
 }
 
 /** The chain of an id or key, oldest root first (topological over supersedes; ties by id). */
@@ -436,7 +497,8 @@ export async function verify(ctx: Context, opts: { files?: string[] } = {}): Pro
 /**
  * §7.6: pending/local records that are superseded or stale and older than 90 days, and notes
  * older than 180 days not recalled in 180 days, move to archive (no tombstone). Committed facts
- * that are due are reported only. `recorded` is the age; `recall:<id>` meta is the last recall.
+ * that are due are reported only. `recorded` is the age; the last use is the later of the
+ * `recall:<id>` meta and the last `served` event in the outcome ledger (the session brief).
  *
  * pending/ and local/ are shared by every worktree, but superseded and stale depend on the
  * worktree (§6.3): such a record is archived only when it is superseded or stale in every
@@ -457,6 +519,8 @@ export async function gc(ctx: Context, opts: { dryRun?: boolean; now?: string } 
     return Number.isNaN(t) || nowMs - t > days * DAY_MS;
   };
   const replacedOrStale = (s: Derived | null): boolean => s !== null && (s.state === 'superseded' || s.state === 'stale');
+  // A record the session brief served was used, as much as a recalled one (0.2 spec §14 correction 5).
+  const briefServed = lastServed(readOutcomes(ctx.layout));
 
   const due: string[] = [];
   const committed: string[] = [];
@@ -471,7 +535,9 @@ export async function gc(ctx: Context, opts: { dryRun?: boolean; now?: string } 
     const replaced = replacedOrStale(derived) && olderThan(row.recorded, GC_SUPERSEDED_DAYS);
     let unused = false;
     if (row.type === 'memory/note' && olderThan(row.recorded, GC_NOTE_DAYS)) {
-      const stamp = ctx.cache.getMeta(`recall:${row.id}`);
+      const recalled = ctx.cache.getMeta(`recall:${row.id}`);
+      const served = briefServed.get(row.id) ?? null;
+      const stamp = recalled === null ? served : served === null || recalled > served ? recalled : served;
       if (stamp !== null) unused = olderThan(stamp, GC_NOTE_DAYS);
       else if (!replaced) {
         // No stamp (never recalled, or the cache was lost): start the clock rather than judge

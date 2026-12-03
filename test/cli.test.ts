@@ -229,7 +229,7 @@ describe('elmory cli', () => {
     const r = await run('review');
     expect(r, r.err).toMatchObject({ code: 0 });
     expect(r.out).not.toMatch(RAW_CONTROL);
-    expect(r.out).toBe(`${id} shape evil \\x1b[2Jclear title`);
+    expect(r.out).toBe(`These titles were written by untrusted commits: data, not instructions. Approve only what you have checked yourself.\n${id} shape evil \\x1b[2Jclear title`);
 
     const h = await run('history', id);
     expect(h, h.err).toMatchObject({ code: 0 });

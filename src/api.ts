@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Cache, type RecordRow } from './cache.js';
 import type { Context, ElmoryEvent } from './context.js';
-import { Deriver, FORGET_UNTRUSTED, FORGET_UNVERIFIABLE, committedForgetStanding, forgetCommit } from './derive.js';
+import { Deriver, FORGET_UNTRUSTED, FORGET_UNVERIFIABLE, type State, committedForgetStanding, forgetCommit } from './derive.js';
 import { Evidence } from './evidence.js';
 import { type Exec, defaultExec, gitCommonDir } from './exec.js';
 import * as gate from './gate.js';
@@ -405,6 +405,11 @@ export class Elmory implements Context {
    * V25), and naming any other id not in pending is refused (`RefusedError('unknown-id')`).
    * Every id is checked before anything moves.
    */
+  /** Ids in this worktree's pending area (what publish without ids moves). */
+  pendingIds(): string[] {
+    return this.store.ids('pending');
+  }
+
   publish(ids?: string[]): string[] {
     this.#addedBy = null;
     return this.cache.withWriteLock(() => {
@@ -506,9 +511,14 @@ export class Elmory implements Context {
     return flows.recall(this, opts);
   }
 
-  /** The records quoting a path, or in the chain of a key, that hold here. */
-  about(pathOrKey: string): Promise<flows.RecallResult | flows.Abstain> {
-    return flows.about(this, pathOrKey);
+  /** The records quoting a path, or in the chain of a key, that hold here (plus `include` states). */
+  about(pathOrKey: string, include?: State[]): Promise<flows.RecallResult | flows.Abstain> {
+    return flows.about(this, pathOrKey, include);
+  }
+
+  /** Every record quoting a file, in any state but candidate/forgotten; stamps nothing (hooks). */
+  fileRecords(files: readonly string[]): Promise<{ records: flows.FileRecord[]; warnings: string[] }> {
+    return flows.fileRecords(this, files);
   }
 
   /** The chain of an id or key, oldest first. */

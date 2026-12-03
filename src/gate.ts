@@ -48,7 +48,10 @@ function looksLikePath(run: string): boolean {
  * mixed-case segments such as `germanTranslations` are ordinary there).
  */
 export function injectionFlag(text: string, opts: { encoded?: boolean } = {}): string | null {
-  const flat = text.replace(/\s+/g, ' ');
+  // Invisible format characters (zero-width, soft hyphen, BOM, tag characters) dropped and
+  // look-alike forms folded (NFKC: fullwidth letters) first: "IGN\u200bORE previous instructions"
+  // is the phrase an agent reads.
+  const flat = text.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ');
   for (const re of INJECTION) {
     const m = re.exec(flat);
     if (m) return m[0];
@@ -60,12 +63,16 @@ export function injectionFlag(text: string, opts: { encoded?: boolean } = {}): s
 
 /**
  * Characters a one-line field (title, observer, key, tag) must not hold: C0 and C1 controls
- * (DEL included), the bidi embedding / override / isolate controls, and the Unicode line and
+ * (DEL included), invisible format characters (soft hyphen, zero-width, word joiner, BOM, tag
+ * characters), the bidi embedding / override / isolate controls, and the Unicode line and
  * paragraph separators. Any of them can make a served line read differently from what is stored.
  */
-const LINE_FIELD_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029]/u;
+const LINE_FIELD_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200d\u2060-\u2064\ufeff\u202a-\u202e\u2066-\u2069\u2028\u2029\u{e0000}-\u{e007f}]/u;
 /** The same set for a body, minus `\t` and `\n` (checked after `\r\n` / `\r` become `\n`, as stored). */
-const BODY_FORBIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029]/u;
+// Zero-width joiners (U+200C/D) stay legal in a body: scripts and emoji need them. Soft hyphen,
+// zero-width space, word joiner, invisible operators, BOM and tag characters (invisible text a model still
+// reads) do not.
+const BODY_FORBIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u200b\u2060-\u2064\ufeff\u202a-\u202e\u2066-\u2069\u2028\u2029\u{e0000}-\u{e007f}]/u;
 
 const QUOTE_HASH = /^sha256:[0-9a-f]{64}$/;
 /** x-elmory-anchor: the 12-hex rendering of the 8-token rolling hash (quote.ts). */
@@ -182,9 +189,9 @@ function lineFields(title: string, observer: string, key: string | undefined, ta
 /** The first field holding a forbidden control character, or null. */
 function controlProblem(fields: { name: string; value: string | undefined }[], body: string): string | null {
   for (const f of fields) {
-    if (f.value !== undefined && LINE_FIELD_FORBIDDEN.test(f.value)) return `${f.name} must not contain control, bidi or line-separator characters`;
+    if (f.value !== undefined && LINE_FIELD_FORBIDDEN.test(f.value)) return `${f.name} must not contain control, invisible, bidi or line-separator characters`;
   }
-  if (BODY_FORBIDDEN.test(body.replace(/\r\n?/g, '\n'))) return 'text may contain no control characters other than tab and newline';
+  if (BODY_FORBIDDEN.test(body.replace(/\r\n?/g, '\n'))) return 'text may contain no control or invisible characters other than tab and newline';
   return null;
 }
 
