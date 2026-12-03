@@ -8,7 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { type ParseArgsConfig, parseArgs } from 'node:util';
 import { ConflictError, Elmory, RefusedError } from './api.js';
+import { brief } from './brief.js';
 import { defaultExec, gitCommonDir } from './exec.js';
+import { HOOK_CLIENTS, HOOK_PROTOCOL, type HookClient, runHook, storeExists } from './hook.js';
+import { INIT_FILES, InitError, init } from './init.js';
 import type { Abstain, RecallResult, Served } from './api.js';
 import type { State } from './derive.js';
 import { type ForgetPreviewScope, type ForgetScope, previewForget } from './forget.js';
@@ -62,6 +65,11 @@ interface Verb {
    * (and so without creating) a store (M3).
    */
   noStore?: (a: Args) => Outcome;
+  /**
+   * With noStore: answer from it whenever no store exists here, inside git too (opening would
+   * create one). For verbs hooks and agents call on any repo, such as brief.
+   */
+  existingStoreOnly?: boolean;
 }
 
 const NO_STORE = 'no Elmory store here';
@@ -401,6 +409,22 @@ const VERBS: Record<string, Verb> = {
       return { data: r, text: lines(out, 'nothing to collect') };
     },
   },
+  brief: {
+    usage: 'brief [--paths p,…]',
+    summary: 'what a session starts with: memories that hold for the files in play, and what needs attention',
+    options: { paths: { type: 'string' } },
+    existingStoreOnly: true,
+    noStore: () => ({
+      data: { text: '', items: [], unconfirmed: [], counts: { records: 0, active: 0, suspect: 0, waiting: 0, unpublished: 0 }, warnings: [] },
+      text: `${NO_STORE} (run elmory init)`,
+    }),
+    async run(e, a) {
+      none(a);
+      const paths = list(a, 'paths');
+      const b = await brief(e, { via: 'cli', ...(paths === undefined ? {} : { paths }) });
+      return { data: b, text: b.text === '' ? 'nothing to brief: no memory matches the files in play' : b.text, warnings: b.warnings };
+    },
+  },
   rebuild: {
     usage: 'rebuild',
     summary: 'index every record file into a fresh cache',
@@ -431,6 +455,20 @@ function forgetPreview(p: { seeds: { id: string; title: string }[]; cascaded: { 
 
 const HELP_SUMMARY = 'this list';
 
+/** Commands outside VERBS: they do not open a store the usual way. */
+const EXTRA = [
+  {
+    name: 'init',
+    usage: `init [--client ${HOOK_CLIENTS.join(',')}] [--shared] [--remove] [--dry-run] [--command <cmd>]`,
+    summary: 'set this repo up for agents: hooks and MCP config (personal, kept out of git; --shared: committed, plus an AGENTS.md block)',
+  },
+  {
+    name: 'hook',
+    usage: `hook <session_start|stop> --client <${HOOK_CLIENTS.join('|')}>`,
+    summary: 'run by agent hooks (reads the hook JSON on stdin; always exits 0)',
+  },
+];
+
 function helpText(): string {
   const width = Math.max(...Object.keys(VERBS).map((v) => v.length));
   return [
@@ -441,6 +479,7 @@ function helpText(): string {
     '       (--worktree: the git toplevel of that path, default the current directory)',
     '',
     ...Object.entries(VERBS).map(([name, v]) => `  ${name.padEnd(width)}  ${v.summary}\n  ${' '.repeat(width)}  elmory ${v.usage}`),
+    ...EXTRA.map((x) => `  ${x.name.padEnd(width)}  ${x.summary}\n  ${' '.repeat(width)}  elmory ${x.usage}`),
     `  ${'help'.padEnd(width)}  ${HELP_SUMMARY}`,
     '',
     'forget --query matches records containing ANY of its words (OR); run it without --confirm first to see them.',
@@ -458,6 +497,7 @@ function helpJson(): unknown {
   return {
     verbs: [
       ...Object.entries(VERBS).map(([name, v]) => ({ name, usage: `elmory ${v.usage}`, summary: v.summary })),
+      ...EXTRA.map((x) => ({ name: x.name, usage: `elmory ${x.usage}`, summary: x.summary })),
       { name: 'help', usage: 'elmory help', summary: HELP_SUMMARY },
     ],
     exitCodes: { ok: EXIT_OK, error: EXIT_ERROR, refused: EXIT_REFUSED, conflict: EXIT_CONFLICT, abstain: EXIT_ABSTAIN },
@@ -522,6 +562,8 @@ async function main(argv: string[]): Promise<number> {
     process.stdout.write(`${json ? JSON.stringify(helpJson()) : helpText()}\n`);
     return EXIT_OK;
   }
+  if (name === 'hook') return hookCommand(rest);
+  if (name === 'init') return initCommand(rest);
   const verb = Object.hasOwn(VERBS, name) ? VERBS[name] : undefined;
   const fail = (code: number, kind: string, message: string, extra: Record<string, unknown> = {}): number => {
     process.stderr.write(`elmory ${inline(name)}: ${inline(oneLine(message))}\n`);
@@ -543,8 +585,11 @@ async function main(argv: string[]): Promise<number> {
   try {
     const observer = checkObserver(str(args, 'observer') ?? defaultObserver());
     const worktree = await resolveWorktree(str(args, 'worktree') ?? process.cwd());
+    const noStore =
+      verb.noStore !== undefined &&
+      (verb.existingStoreOnly === true ? !storeExists(worktree) : await noStoreAt(worktree));
     const out =
-      verb.noStore !== undefined && (await noStoreAt(worktree))
+      noStore && verb.noStore !== undefined
         ? verb.noStore(args)
         : await verb.run((e = await Elmory.open({ worktree, observer })), args);
     process.stdout.write(`${json ? JSON.stringify(out.data) : multiline(out.text)}\n`);
@@ -561,6 +606,112 @@ async function main(argv: string[]): Promise<number> {
     return fail(EXIT_ERROR, 'error', err instanceof Error ? err.message : String(err));
   } finally {
     e?.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// hook and init
+
+/** A hook that takes longer than this prints nothing: Codex kills SessionStart hooks at 20 s. */
+const HOOK_BUDGET_MS: Record<string, number> = { session_start: 10_000, stop: 5_000 };
+const MAX_STDIN = 4 * 1024 * 1024;
+
+async function readStdin(): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of process.stdin) {
+    const b = c as Buffer;
+    size += b.length;
+    if (size > MAX_STDIN) return '';
+    chunks.push(b);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** `elmory hook <event> --client <c>`: always exit 0, print only what the client should read. */
+async function hookCommand(argv: string[]): Promise<number> {
+  if (argv[0] === '--protocol') {
+    process.stdout.write(`${HOOK_PROTOCOL}\n`);
+    return EXIT_OK;
+  }
+  try {
+    const { values, positionals } = parseArgs({ args: argv, options: { client: { type: 'string' } }, allowPositionals: true, strict: false });
+    const event = positionals[0] ?? '';
+    const timer = setTimeout(() => process.exit(0), HOOK_BUDGET_MS[event] ?? 5_000);
+    timer.unref();
+    const out = await runHook(event, typeof values.client === 'string' ? values.client : '', await readStdin());
+    if (out !== '') process.stdout.write(`${out}\n`);
+  } catch {
+    // never fail the agent
+  }
+  return EXIT_OK;
+}
+
+/** Clients whose project folder exists here, for `init` without --client. */
+function detectClients(worktree: string): HookClient[] {
+  const dirs: Record<HookClient, string> = { claude: '.claude', codex: '.codex', cursor: '.cursor' };
+  return HOOK_CLIENTS.filter((c) => fs.existsSync(path.join(worktree, dirs[c])));
+}
+
+async function initCommand(argv: string[]): Promise<number> {
+  let json = argv.includes('--json');
+  const usage = `usage: elmory ${EXTRA[0]?.usage ?? 'init'}`;
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(`${usage}\n${EXTRA[0]?.summary ?? ''}\nwithout --client: the agents whose folder (.claude, .codex, .cursor) exists in this repo\n`);
+    return EXIT_OK;
+  }
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      options: {
+        json: { type: 'boolean' },
+        worktree: { type: 'string' },
+        observer: { type: 'string' },
+        client: { type: 'string' },
+        shared: { type: 'boolean' },
+        remove: { type: 'boolean' },
+        'dry-run': { type: 'boolean' },
+        command: { type: 'string' },
+      },
+      allowPositionals: true,
+      strict: true,
+    });
+    json = values.json === true;
+    if (positionals.length > 0) throw new InitError(`unexpected argument: ${positionals[0]}; ${usage}`);
+    const worktree = await resolveWorktree(typeof values.worktree === 'string' ? values.worktree : process.cwd());
+    const named = typeof values.client === 'string' ? values.client.split(',').map((c) => c.trim()).filter((c) => c !== '') : null;
+    const clients = (named ?? detectClients(worktree)) as HookClient[];
+    if (clients.length === 0) throw new InitError(`no agent folder (.claude, .codex, .cursor) here; name one with --client ${HOOK_CLIENTS.join(',')}`);
+    const remove = values.remove === true;
+    const dryRun = values['dry-run'] === true;
+    const commonDir = await gitCommonDir(defaultExec, worktree);
+    const ls = commonDir === null ? null : await defaultExec('git', ['ls-files', '--', ...INIT_FILES], { cwd: worktree });
+    const tracked = new Set((ls?.code === 0 ? ls.stdout : '').split('\n').filter((l) => l !== ''));
+    // The store must exist for hooks to answer: create it (the same open every write does).
+    if (!remove && !dryRun) (await Elmory.open({ worktree, observer: checkObserver(typeof values.observer === 'string' ? values.observer : defaultObserver()) })).close();
+    const report = init(worktree, {
+      clients,
+      shared: values.shared === true,
+      remove,
+      dryRun,
+      tracked,
+      excludeFile: commonDir === null ? null : path.join(commonDir, 'info', 'exclude'),
+      ...(typeof values.command === 'string' ? { command: values.command } : {}),
+      ...(process.env.PATH === undefined ? {} : { envPath: process.env.PATH }),
+    });
+    if (json) process.stdout.write(`${JSON.stringify({ clients, ...report, dryRun })}\n`);
+    else {
+      const lines = report.changes.map((c) => `${dryRun ? 'would be ' : ''}${c.action} ${c.file}`);
+      if (lines.length === 0) lines.push(remove ? 'nothing to remove' : 'nothing to change');
+      process.stdout.write(`${[`clients: ${clients.join(', ')}`, ...lines, ...report.notes.map((n) => `note: ${n}`)].join('\n')}\n`);
+    }
+    return EXIT_OK;
+  } catch (err) {
+    const message = oneLine(err instanceof Error ? err.message : String(err));
+    process.stderr.write(`elmory init: ${inline(message)}\n`);
+    if (json) process.stdout.write(`${JSON.stringify({ error: err instanceof InitError ? 'usage' : 'error', message })}\n`);
+    return EXIT_ERROR;
   }
 }
 

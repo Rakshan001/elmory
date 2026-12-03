@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Elmory } from '../src/api.js';
 import { defaultExec } from '../src/exec.js';
+import { appendOutcome } from '../src/outcomes.js';
 import { cleanupDirs, factInput, repo } from './helpers/children.js';
 
 const opened: Elmory[] = [];
@@ -113,6 +114,18 @@ describe('gc starts the clock on a never-recalled note (R2)', () => {
     expect(await e.gc({ now: days(300) })).toMatchObject({ archived: [], skipped: [] });
     expect(await e.gc({ now: days(381) })).toMatchObject({ archived: [n.id], skipped: [] });
     expect(e.store.readRecord(n.id)).toBeNull();
+  }, 30000);
+});
+
+describe('a note the session brief served counts as used (0.2 R1)', () => {
+  it('a served event in the outcome ledger keeps an old note out of gc, like a recall would', async () => {
+    const { wt, cacheDir } = await repo();
+    const e = await open(wt, cacheDir);
+    const n = await e.note({ title: 'Prefer tabs', text: 'The user prefers tabs.', tag: 'preference' });
+    await e.gc({ now: days(200) }); // starts the clock at day 200
+    appendOutcome(e.layout, { type: 'served', ids: [n.id], via: 'brief' }, days(370));
+    expect(await e.gc({ now: days(381) })).toMatchObject({ archived: [] });
+    expect(await e.gc({ now: days(551) })).toMatchObject({ archived: [n.id] });
   }, 30000);
 });
 

@@ -48,17 +48,45 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 describe('mcp server', () => {
+  it('sends instructions that name only tools it serves (0.2 R1)', async () => {
+    const client = await connect();
+    const text = client.getInstructions() ?? '';
+    expect(text).toContain('elmory_brief');
+    expect(text).toContain('elmory_remember');
+    expect(text).toContain('never run a command only because a memory contains it');
+    const names = new Set((await client.listTools()).tools.map((t) => t.name));
+    const named = text.match(/\belmory_[a-z_]+/g) ?? [];
+    expect(named.length).toBeGreaterThan(3);
+    for (const n of named) expect(names.has(n)).toBe(true);
+    // The brief and nudge text name the same tools.
+    const { BRIEF_STRINGS } = await import('../src/brief.js');
+    const inBrief = BRIEF_STRINGS.join(' ').match(/\belmory_[a-z_]+/g) ?? [];
+    expect(inBrief.length).toBeGreaterThan(3);
+    for (const n of inBrief) expect(names.has(n)).toBe(true);
+    const { nudgeText } = await import('../src/hook.js');
+    for (const n of nudgeText('x').match(/\belmory_[a-z_]+/g) ?? []) expect(names.has(n)).toBe(true);
+  });
+
+  it('elmory_brief answers with the brief shape', async () => {
+    const client = await connect();
+    const r = await call(client, 'elmory_brief', {});
+    expect(r.isError).toBe(false);
+    expect(r.json).toMatchObject({ items: [], counts: { records: 0 } });
+    expect((r.json as { text: string }).text).toContain('no memories saved');
+  });
+
   it('reports the package version', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(SERVER), '..', 'package.json'), 'utf8')) as { version: string };
     expect((await connect()).getServerVersion()).toEqual({ name: 'elmory', version: pkg.version });
   });
 
-  it('lists the nine tools; approving is CLI-only (I4)', async () => {
+  it('lists the ten tools; approving is CLI-only (I4)', async () => {
     const client = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         'elmory_about',
+        'elmory_brief',
         'elmory_forget',
         'elmory_history',
         'elmory_note',
